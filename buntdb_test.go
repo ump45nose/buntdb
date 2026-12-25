@@ -7,6 +7,7 @@ import (
 	"io/ioutil"
 	"math/rand"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,6 +186,47 @@ func TestMutatingIterator(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCaseInsensitiveSpatialIndex(t *testing.T) {
+	// https://github.com/tidwall/buntdb/issues/129
+	db := testOpen(t)
+	defer testClose(db)
+	if err := db.Update(func(tx *Tx) error {
+		return tx.CreateSpatialIndexOptions("fleet", "FLEET:*", &IndexOptions{
+			CaseInsensitiveKeyMatching: true,
+		}, IndexRect)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *Tx) error {
+		if _, _, err := tx.Set("Fleet:1", "[0 0],[1 1]", nil); err != nil {
+			return err
+		}
+		if _, _, err := tx.Set("fleet:2", "[0 0],[2 2]", nil); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		var keys []string
+		err := tx.Intersects("fleet", "[0 0],[5 5]", func(key, value string) bool {
+			keys = append(keys, key)
+			return true
+		})
+		if err != nil {
+			return err
+		}
+		sort.Strings(keys)
+		if got := strings.Join(keys, ","); got != "Fleet:1,fleet:2" {
+			return fmt.Errorf("expected 'Fleet:1,fleet:2', got '%s'", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
