@@ -92,6 +92,32 @@ func TestBackgroundOperations(t *testing.T) {
 		t.Fatalf("expecting '%v', got '%v'", 200, n)
 	}
 }
+func TestLoadInvalidRESP(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{"short set command name", "*3\r\n$1\r\nS\r\n$1\r\nk\r\n$1\r\nv\r\n"},
+		{"short del command name", "*2\r\n$2\r\nDE\r\n$1\r\nk\r\n"},
+		{"empty command name", "*1\r\n$0\r\n\r\n"},
+		{"overflowing part size", "*3\r\n$3\r\nset\r\n$9223372036854775808\r\n"},
+		{"overflowing command count", "*9223372036854775808\r\n"},
+		{"non-numeric part size", "*3\r\n$3\r\nset\r\n$x\r\nk\r\n$1\r\nv\r\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.Load(strings.NewReader(tt.data)); err != ErrInvalid {
+				t.Fatalf("expected ErrInvalid, got %v", err)
+			}
+		})
+	}
+}
+
 func TestSaveLoad(t *testing.T) {
 	db, _ := Open(":memory:")
 	defer db.Close()
