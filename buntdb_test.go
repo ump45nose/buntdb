@@ -2958,3 +2958,68 @@ func TestIssue112(t *testing.T) {
 		return err
 	})
 }
+
+func TestAOFTransactionAtomicity(t *testing.T) {
+	path := t.TempDir() + "/data.db"
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Update(func(tx *Tx) error {
+		if _, _, err := tx.Set("a", "1", nil); err != nil {
+			return err
+		}
+		_, _, err := tx.Set("b", "2", nil)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execRecord := []byte("*1\r\n$4\r\nEXEC\r\n")
+	if !bytes.HasSuffix(data, execRecord) {
+		t.Fatalf("expected file to end with EXEC record, got %q", data)
+	}
+	// Cut off the trailing part of the second SET record and the EXEC marker,
+	// simulating a crash in the middle of a transaction write.
+	cut := len(data) - len(execRecord) - 5
+	if err := os.WriteFile(path, data[:cut], 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.View(func(tx *Tx) error {
+		if _, err := tx.Get("a"); err != ErrNotFound {
+			return fmt.Errorf("expected a to be rolled back, got %v", err)
+		}
+		if _, err := tx.Get("b"); err != ErrNotFound {
+			return fmt.Errorf("expected b to be rolled back, got %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The partial transaction must already have been truncated from the file.
+	truncated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(truncated) != 0 {
+		t.Fatalf("expected partial transaction to be truncated, got %q", truncated)
+	}
+}

@@ -803,10 +803,79 @@ func renameFile(src, dest string) error {
 	return err
 }
 
+// aofCommand is a parsed command buffered while reading a MULTI/EXEC block.
+type aofCommand struct {
+	parts       []string
+	cmdByteSize int64
+}
+
+// applyCommand applies a single AOF command (SET, DEL, or FLUSHDB) to the
+// database.
+func (db *DB) applyCommand(parts []string, modTime time.Time) error {
+	if len(parts) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(parts[0])
+	if lower == "set" {
+		// SET
+		if len(parts) < 3 || len(parts) == 4 || len(parts) > 5 {
+			return ErrInvalid
+		}
+		if len(parts) == 5 {
+			arg := strings.ToLower(parts[3])
+			if arg != "ex" && arg != "ae" {
+				return ErrInvalid
+			}
+			ex, err := strconv.ParseInt(parts[4], 10, 64)
+			if err != nil {
+				return err
+			}
+			var exat time.Time
+			now := time.Now()
+			if arg == "ex" {
+				dur := (time.Duration(ex) * time.Second) - now.Sub(modTime)
+				exat = now.Add(dur)
+			} else {
+				exat = time.Unix(ex, 0)
+			}
+			if exat.After(now) {
+				db.insertIntoDatabase(&dbItem{
+					key: parts[1],
+					val: parts[2],
+					opts: &dbItemOpts{
+						ex:   true,
+						exat: exat,
+					},
+				})
+			} else {
+				db.deleteFromDatabase(&dbItem{
+					key: parts[1],
+				})
+			}
+		} else {
+			db.insertIntoDatabase(&dbItem{key: parts[1], val: parts[2]})
+		}
+	} else if lower == "del" {
+		// DEL
+		if len(parts) != 2 {
+			return ErrInvalid
+		}
+		db.deleteFromDatabase(&dbItem{key: parts[1]})
+	} else if lower == "flushdb" {
+		db.keys = btreeNew(lessCtx(nil))
+		db.exps = btreeNew(lessCtx(&exctx{db}))
+		db.idxs = make(map[string]*index)
+	} else {
+		return ErrInvalid
+	}
+	return nil
+}
+
 // readLoad reads from the reader and loads commands into the database.
 // modTime is the modified time of the reader, should be no greater than
 // the current time.Now().
-// Returns the number of bytes of the last command read and the error if any.
+// Returns the number of bytes of the last committed transaction read and the
+// error if any.
 func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 	defer func() {
 		if err == io.EOF {
@@ -817,12 +886,18 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 	data := make([]byte, 4096)
 	parts := make([]string, 0, 8)
 	r := bufio.NewReader(rd)
+	var pending []aofCommand
+	var pendingSize int64
+	inMulti := false
 	for {
 		// peek at the first byte. If it's a 'nul' control character then
 		// ignore it and move to the next byte.
 		c, err := r.ReadByte()
 		if err != nil {
 			if err == io.EOF {
+				if inMulti {
+					return totalSize, io.ErrUnexpectedEOF
+				}
 				err = nil
 			}
 			return totalSize, err
@@ -919,72 +994,50 @@ func (db *DB) readLoad(rd io.Reader, modTime time.Time) (n int64, err error) {
 		if len(parts) == 0 {
 			continue
 		}
-		if (parts[0][0] == 's' || parts[0][0] == 'S') &&
-			(parts[0][1] == 'e' || parts[0][1] == 'E') &&
-			(parts[0][2] == 't' || parts[0][2] == 'T') {
-			// SET
-			if len(parts) < 3 || len(parts) == 4 || len(parts) > 5 {
+		switch strings.ToLower(parts[0]) {
+		case "multi":
+			if len(parts) != 1 || inMulti {
 				return totalSize, ErrInvalid
 			}
-			if len(parts) == 5 {
-				arg := strings.ToLower(parts[3])
-				if arg != "ex" && arg != "ae" {
-					return totalSize, ErrInvalid
-				}
-				ex, err := strconv.ParseInt(parts[4], 10, 64)
-				if err != nil {
+			inMulti = true
+			pending = pending[:0]
+			pendingSize = cmdByteSize
+		case "exec":
+			if len(parts) != 1 || !inMulti {
+				return totalSize, ErrInvalid
+			}
+			for _, cmd := range pending {
+				if err := db.applyCommand(cmd.parts, modTime); err != nil {
 					return totalSize, err
 				}
-				var exat time.Time
-				now := time.Now()
-				if arg == "ex" {
-					dur := (time.Duration(ex) * time.Second) - now.Sub(modTime)
-					exat = now.Add(dur)
-				} else {
-					exat = time.Unix(ex, 0)
-				}
-				if exat.After(now) {
-					db.insertIntoDatabase(&dbItem{
-						key: parts[1],
-						val: parts[2],
-						opts: &dbItemOpts{
-							ex:   true,
-							exat: exat,
-						},
-					})
-				} else {
-					db.deleteFromDatabase(&dbItem{
-						key: parts[1],
-					})
-				}
+			}
+			totalSize += pendingSize + cmdByteSize
+			pending = pending[:0]
+			pendingSize = 0
+			inMulti = false
+		default:
+			if inMulti {
+				pending = append(pending, aofCommand{
+					parts:       append([]string(nil), parts...),
+					cmdByteSize: cmdByteSize,
+				})
+				pendingSize += cmdByteSize
 			} else {
-				db.insertIntoDatabase(&dbItem{key: parts[1], val: parts[2]})
+				if err := db.applyCommand(parts, modTime); err != nil {
+					return totalSize, err
+				}
+				totalSize += cmdByteSize
 			}
-		} else if (parts[0][0] == 'd' || parts[0][0] == 'D') &&
-			(parts[0][1] == 'e' || parts[0][1] == 'E') &&
-			(parts[0][2] == 'l' || parts[0][2] == 'L') {
-			// DEL
-			if len(parts) != 2 {
-				return totalSize, ErrInvalid
-			}
-			db.deleteFromDatabase(&dbItem{key: parts[1]})
-		} else if (parts[0][0] == 'f' || parts[0][0] == 'F') &&
-			strings.ToLower(parts[0]) == "flushdb" {
-			db.keys = btreeNew(lessCtx(nil))
-			db.exps = btreeNew(lessCtx(&exctx{db}))
-			db.idxs = make(map[string]*index)
-		} else {
-			return totalSize, ErrInvalid
 		}
-		totalSize += cmdByteSize
 	}
 }
 
 // load reads entries from the append only database file and fills the database.
-// The file format uses the Redis append only file format, which is and a series
-// of RESP commands. For more information on RESP please read
-// http://redis.io/topics/protocol. The only supported RESP commands are DEL and
-// SET.
+// The file format uses the Redis append only file format, which is a series of
+// RESP commands. For more information on RESP please read
+// http://redis.io/topics/protocol. Transactions are framed with MULTI and EXEC
+// so that a partially written transaction can be discarded during recovery.
+// The other supported RESP commands are DEL, SET, and FLUSHDB.
 func (db *DB) load() error {
 	fi, err := db.file.Stat()
 	if err != nil {
@@ -1228,6 +1281,9 @@ func (tx *Tx) Commit() error {
 	var err error
 	if tx.db.persist && (len(tx.wc.commitItems) > 0 || tx.wc.rbkeys != nil) {
 		tx.db.buf = tx.db.buf[:0]
+		// Frame the transaction in the append-only file so recovery can discard
+		// a transaction whose records were only partially written.
+		tx.db.buf = append(tx.db.buf, "*1\r\n$5\r\nMULTI\r\n"...)
 		// write a flushdb if a deleteAll was called.
 		if tx.wc.rbkeys != nil {
 			tx.db.buf = append(tx.db.buf, "*1\r\n$7\r\nflushdb\r\n"...)
@@ -1241,6 +1297,7 @@ func (tx *Tx) Commit() error {
 				tx.db.buf = item.writeSetTo(tx.db.buf, now)
 			}
 		}
+		tx.db.buf = append(tx.db.buf, "*1\r\n$4\r\nEXEC\r\n"...)
 		// Flushing the buffer only once per transaction.
 		// If this operation fails then the write did failed and we must
 		// rollback.
