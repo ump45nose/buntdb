@@ -2958,3 +2958,59 @@ func TestIssue112(t *testing.T) {
 		return err
 	})
 }
+
+func TestLoadMalformedAOF(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr error
+	}{
+		{"one byte set", "*3\r\n$1\r\nS\r\n$1\r\nk\r\n$1\r\nv\r\n", ErrInvalid},
+		{"two byte del", "*2\r\n$2\r\nDE\r\n$1\r\nk\r\n", ErrInvalid},
+		{"empty command", "*1\r\n$0\r\n\r\n", ErrInvalid},
+		{"overflow part size", "*3\r\n$3\r\nset\r\n$9223372036854775808\r\n", ErrInvalid},
+		{"overflow command count", "*9223372036854775808\r\n$3\r\nset\r\n", ErrInvalid},
+		{"huge part size", "*1\r\n$4611686018427387904\r\n", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			err = db.Load(strings.NewReader(tt.input))
+			if err == nil {
+				t.Fatal("expected an error for malformed AOF input")
+			}
+			if tt.wantErr != nil && err != tt.wantErr {
+				t.Fatalf("expected %v, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestLoadValidAOF(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	input := "*3\r\n$3\r\nset\r\n$1\r\na\r\n$1\r\nb\r\n" +
+		"*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$1\r\nd\r\n" +
+		"*2\r\n$3\r\ndel\r\n$1\r\na\r\n"
+	if err := db.Load(strings.NewReader(input)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.View(func(tx *Tx) error {
+		if v, err := tx.Get("a"); err != ErrNotFound {
+			return fmt.Errorf("expected a to be deleted, got %q, %v", v, err)
+		}
+		if v, err := tx.Get("c"); err != nil || v != "d" {
+			return fmt.Errorf("expected c=d, got %q, %v", v, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
